@@ -409,6 +409,8 @@ public class MIPSDecompiler
             "{",
             "    for (int i = 0; i < 32; i++) gpr[i] = 0;",
             "    sp = 0x01FFFE00u;",
+            "    /* Ensure assembler temporary register is non-zero to follow boot path */",
+            "    at = 1;",
             "    gp = 0x00000000u;",
             "    fp = 0x00000000u;",
             "    ra = 0u;",

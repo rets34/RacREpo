@@ -150,15 +150,44 @@ public class FunctionDiscoveryEngine
     // =========================================================
     private IEnumerable<uint> ResolveIndirect(MIPSInstruction instr)
     {
-        // Placeholder safe heuristic:
-        // PS2 code often uses register 25 ($t9) for function pointers
+        // Conservative heuristic: look backwards for a nearby `lui` + `ori`
+        // sequence that materializes a 32-bit constant into the target register
+        // e.g.  lui t9,0x1234; ori t9,t9,0x5678; ...; jalr t9
+        var targetReg = instr.Rs;
+        const int maxBack = 8; // check up to 8 instructions (32 bytes)
 
-        if (instr.Rs == 25 || instr.Rt == 25)
+        for (int i = 1; i <= maxBack; i++)
         {
-            // In a full system you'd resolve register state here
-            yield break;
+            uint scanAddr = instr.Address - (uint)(i * 4);
+            if (scanAddr == 0 || !IsCode(scanAddr))
+                break;
+
+            uint raw = _ram.Read32(scanAddr);
+            var dec = MIPSDisassembler.Decode(scanAddr, raw);
+
+            if (dec.Mnemonic == "lui" && dec.Rt == targetReg)
+            {
+                // look forward for an `ori` that completes the constant
+                for (int j = 1; j <= 4; j++)
+                {
+                    uint faddr = scanAddr + (uint)(j * 4);
+                    if (!IsCode(faddr)) break;
+                    uint fraw = _ram.Read32(faddr);
+                    var fdec = MIPSDisassembler.Decode(faddr, fraw);
+                    if ((fdec.Mnemonic == "ori" || fdec.Mnemonic == "addi" || fdec.Mnemonic == "addiu") && fdec.Rt == targetReg && fdec.Rs == targetReg)
+                    {
+                        uint high = (uint)dec.UImmediate;
+                        uint low = (uint)fdec.UImmediate;
+                        uint candidate = (high << 16) | low;
+                        if (IsCode(candidate))
+                            yield return Normalize(candidate);
+                        yield break;
+                    }
+                }
+            }
         }
 
+        // Very conservative fallback: no resolution
         yield break;
     }
 
