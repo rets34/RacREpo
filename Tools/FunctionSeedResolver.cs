@@ -173,7 +173,10 @@ public static class FunctionSeedResolver
             for (int offset = 0; offset + 3 < data.Length; offset += 4)
             {
                 uint address = section.Addr + (uint)offset;
-                uint raw = BitConverter.ToUInt32(data, offset);
+                uint raw = ((uint)data[offset] << 24) |
+                           ((uint)data[offset + 1] << 16) |
+                           ((uint)data[offset + 2] << 8) |
+                           ((uint)data[offset + 3]);
                 var instr = MIPSDisassembler.Decode(address, raw);
 
                 if (instr.Mnemonic == "jal" || instr.Mnemonic == "j")

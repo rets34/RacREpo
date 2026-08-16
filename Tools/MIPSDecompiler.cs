@@ -130,14 +130,15 @@ public class MIPSDecompiler
 
         var cPath = Path.Combine(outputDirectory, moduleName + ".c");
         var launcherPath = Path.Combine(outputDirectory, moduleName + "_launcher.c");
+        var runtimePath = Path.Combine(outputDirectory, moduleName + "_runtime.c");
 
         var cSource = GenerateCModule(moduleName, entryPoint, functionBlocks);
         var launcherSource = GenerateCLauncher(moduleName, entryPoint);
+        var runtimeSource = GenerateCRuntime(moduleName);
 
         File.WriteAllText(cPath, cSource);
         File.WriteAllText(launcherPath, launcherSource);
-
-        TryCompileAndRun(moduleName, outputDirectory);
+        File.WriteAllText(runtimePath, runtimeSource);
     }
 
     public string GenerateCModule(
@@ -147,30 +148,71 @@ public class MIPSDecompiler
     {
         var lines = new List<string>
         {
+            "#ifndef __RA_C_DECOMPILER_TYPES__",
+            "#define __RA_C_DECOMPILER_TYPES__",
             "#include <stdint.h>",
             "#include <stdio.h>",
             "#include <string.h>",
-            "",
             "typedef int32_t s32;",
             "typedef uint32_t u32;",
             "typedef uint8_t u8;",
+            "#endif",
             "",
             "#define MEM_SIZE 0x02000000",
             "#define MEM_MASK 0x01FFFFFF",
             "",
-            "static u32 gpr[32];",
-            "static u8 mem[MEM_SIZE];",
+            "#define zero gpr[0]",
+            "#define at gpr[1]",
+            "#define v0 gpr[2]",
+            "#define v1 gpr[3]",
+            "#define a0 gpr[4]",
+            "#define a1 gpr[5]",
+            "#define a2 gpr[6]",
+            "#define a3 gpr[7]",
+            "#define t0 gpr[8]",
+            "#define t1 gpr[9]",
+            "#define t2 gpr[10]",
+            "#define t3 gpr[11]",
+            "#define t4 gpr[12]",
+            "#define t5 gpr[13]",
+            "#define t6 gpr[14]",
+            "#define t7 gpr[15]",
+            "#define s0 gpr[16]",
+            "#define s1 gpr[17]",
+            "#define s2 gpr[18]",
+            "#define s3 gpr[19]",
+            "#define s4 gpr[20]",
+            "#define s5 gpr[21]",
+            "#define s6 gpr[22]",
+            "#define s7 gpr[23]",
+            "#define t8 gpr[24]",
+            "#define t9 gpr[25]",
+            "#define k0 gpr[26]",
+            "#define k1 gpr[27]",
+            "#define gp gpr[28]",
+            "#define sp gpr[29]",
+            "#define fp gpr[30]",
+            "#define ra gpr[31]",
+            "",
+            "u32 gpr[32];",
+            "u8 mem[MEM_SIZE];",
             "",
             "static u32 load_u32(u32 addr)",
             "{",
-            "    u32 value = 0;",
-            "    memcpy(&value, mem + (addr & MEM_MASK), sizeof(value));",
-            "    return value;",
+            "    u32 baseAddr = addr & MEM_MASK;",
+            "    return ((u32)mem[baseAddr] << 24) |",
+            "           ((u32)mem[baseAddr + 1] << 16) |",
+            "           ((u32)mem[baseAddr + 2] << 8) |",
+            "           ((u32)mem[baseAddr + 3]);",
             "}",
             "",
             "static void store_u32(u32 addr, u32 value)",
             "{",
-            "    memcpy(mem + (addr & MEM_MASK), &value, sizeof(value));",
+            "    u32 baseAddr = addr & MEM_MASK;",
+            "    mem[baseAddr] = (u8)(value >> 24);",
+            "    mem[baseAddr + 1] = (u8)(value >> 16);",
+            "    mem[baseAddr + 2] = (u8)(value >> 8);",
+            "    mem[baseAddr + 3] = (u8)value;",
             "}",
             ""
         };
@@ -225,12 +267,19 @@ public class MIPSDecompiler
                 }
             }
 
-            foreach (var labelAddr in labels.OrderBy(a => a))
+            var orderedLabelAddresses = new List<uint> { fn.Key };
+            orderedLabelAddresses.AddRange(labels.Where(a => a != fn.Key).OrderBy(a => a));
+
+            foreach (var labelAddr in orderedLabelAddresses)
             {
                 lines.Add($"    {BuildLabelName(fn.Key, labelAddr)}:");
             }
 
-            foreach (var block in fn.Value.OrderBy(b => b.StartAddress))
+            var orderedBlocks = fn.Value
+                .OrderBy(b => b.StartAddress == fn.Key ? uint.MinValue : b.StartAddress)
+                .ToList();
+
+            foreach (var block in orderedBlocks)
             {
                 foreach (var instr in block.Instructions)
                 {
@@ -258,7 +307,8 @@ public class MIPSDecompiler
             {
                 lines.Add($"void func_{target:X8}(void)");
                 lines.Add("{");
-                lines.Add($"    /* unresolved target func_{target:X8} */");
+                lines.Add($"    printf(\"[UNRESOLVED CALL] func_{target:X8}()\\n\");");
+                lines.Add("    exit(1);");
                 lines.Add("}");
                 lines.Add("");
             }
@@ -269,7 +319,120 @@ public class MIPSDecompiler
 
     public string GenerateCLauncher(string moduleName, uint entryPoint)
     {
-        return $"#include \"{moduleName}.c\"\n\nint main(void) {{\n    func_{entryPoint:X8}();\n    return 0;\n}}\n";
+        return $"#include \"{moduleName}_runtime.c\"\n#include \"{moduleName}.c\"\n\nint main(void) {{\n    InitRegisters();\n    LoadMemoryImage();\n    func_{entryPoint:X8}();\n    return 0;\n}}\n";
+    }
+
+    public string GenerateCRuntime(string moduleName)
+    {
+        var lines = new List<string>
+        {
+            "#include <stdint.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            "#include <string.h>",
+            "",
+            "#ifndef __RA_C_DECOMPILER_TYPES__",
+            "#define __RA_C_DECOMPILER_TYPES__",
+            "typedef int32_t s32;",
+            "typedef uint32_t u32;",
+            "typedef uint8_t u8;",
+            "#endif",
+            "#define MEM_SIZE 0x02000000",
+            "",
+            "extern u32 gpr[32];",
+            "extern u8 mem[MEM_SIZE];",
+            "#define zero gpr[0]",
+            "#define at gpr[1]",
+            "#define v0 gpr[2]",
+            "#define v1 gpr[3]",
+            "#define a0 gpr[4]",
+            "#define a1 gpr[5]",
+            "#define a2 gpr[6]",
+            "#define a3 gpr[7]",
+            "#define t0 gpr[8]",
+            "#define t1 gpr[9]",
+            "#define t2 gpr[10]",
+            "#define t3 gpr[11]",
+            "#define t4 gpr[12]",
+            "#define t5 gpr[13]",
+            "#define t6 gpr[14]",
+            "#define t7 gpr[15]",
+            "#define s0 gpr[16]",
+            "#define s1 gpr[17]",
+            "#define s2 gpr[18]",
+            "#define s3 gpr[19]",
+            "#define s4 gpr[20]",
+            "#define s5 gpr[21]",
+            "#define s6 gpr[22]",
+            "#define s7 gpr[23]",
+            "#define t8 gpr[24]",
+            "#define t9 gpr[25]",
+            "#define k0 gpr[26]",
+            "#define k1 gpr[27]",
+            "#define gp gpr[28]",
+            "#define sp gpr[29]",
+            "#define fp gpr[30]",
+            "#define ra gpr[31]",
+            "",
+            "static void UnknownSyscall(int id)",
+            "{",
+            "    fprintf(stderr, \"[UNKNOWN SYSCALL] 0x%02x\\n\", id);",
+            "    fflush(stderr);",
+            "}",
+            "",
+            "static void UnresolvedBranch(const char* kind, unsigned int reg)",
+            "{",
+            "    fprintf(stderr, \"[UNRESOLVED %s] register $%u\\n\", kind, reg);",
+            "    exit(1);",
+            "}",
+            "",
+            "static void ExitProgram(void)",
+            "{",
+            "    exit(0);",
+            "}",
+            "",
+            "static void PrintSyscall(unsigned int value)",
+            "{",
+            "    printf(\"[PS2 PRINT] %u\\n\", value);",
+            "}",
+            "",
+            "static void IO(unsigned int arg0, unsigned int arg1, unsigned int arg2, unsigned int arg3)",
+            "{",
+            "    printf(\"[PS2 IO] a0=%08x a1=%08x a2=%08x a3=%08x\\n\", arg0, arg1, arg2, arg3);",
+            "}",
+            "",
+            "static void FlushCache(void) {}",
+            "static void EnableInterrupts(void) {}",
+            "static void DisableInterrupts(void) {}",
+            "",
+            "static void InitRegisters(void)",
+            "{",
+            "    for (int i = 0; i < 32; i++) gpr[i] = 0;",
+            "    sp = 0x01FFFE00u;",
+            "    gp = 0x00000000u;",
+            "    fp = 0x00000000u;",
+            "    ra = 0u;",
+            "    v0 = 0;",
+            "    v1 = 0;",
+            "    a0 = 0;",
+            "    a1 = 0;",
+            "    a2 = 0;",
+            "    a3 = 0;",
+            "    gpr[27] = 0x00000000u;",  
+            "}",
+            "",
+            "static void LoadMemoryImage(void)",
+            "{",
+            "    FILE* file = fopen(\"DecompiledGame_ram.bin\", \"rb\");",
+            "    if (!file) { perror(\"Failed to open RAM image\"); exit(1); }",
+            "    size_t read = fread(mem, 1, MEM_SIZE, file);",
+            "    if (read != MEM_SIZE) { fprintf(stderr, \"Expected %d bytes, read %zu\\n\", MEM_SIZE, read); fclose(file); exit(1); }",
+            "    fclose(file);",
+            "}",
+            ""
+        };
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     private static string BuildLabelName(uint functionAddress, uint labelAddress)
@@ -326,16 +489,26 @@ public class MIPSDecompiler
             return $"if ((s32)gpr[{instr.Rs}] >= 0) goto {BuildLabelName(functionAddress, instr.BranchTarget)};";
 
         if (instr.Mnemonic == "jal")
-            return $"gpr[31] = 0; func_{instr.TargetAddress:X8}();";
+            return $"{{ u32 saved_ra = ra; ra = 0; func_{instr.TargetAddress:X8}(); ra = saved_ra; }}";
 
         if (instr.Mnemonic == "jalr")
-            return $"gpr[31] = 0; return;";
+        {
+            if (instr.Rs == 31)
+                return "return;";
+
+            return $"UnresolvedBranch(\"jalr\", {instr.Rs}); return;";
+        }
 
         if (instr.Mnemonic == "jr")
-            return "return;";
+        {
+            if (instr.Rs == 31)
+                return "return;";
+
+            return $"UnresolvedBranch(\"jr\", {instr.Rs}); return;";
+        }
 
         if (instr.IsSyscall)
-            return $"/* syscall {instr.SyscallCode} */";
+            return PS2SyscallEmitter.Emit(instr);
 
         return $"/* {instr.Mnemonic} {instr.Operands} */";
     }
@@ -345,8 +518,11 @@ public class MIPSDecompiler
         return $"void func_{targetAddress:X8}(void);";
     }
 
-    private void TryCompileAndRun(string moduleName, string outputDirectory)
+    public bool TryCompileModule(string moduleName, string outputDirectory, out string executablePath, out string output)
     {
+        executablePath = Path.Combine(outputDirectory, moduleName);
+        output = string.Empty;
+
         try
         {
             string compiler = "cc";
@@ -354,7 +530,7 @@ public class MIPSDecompiler
                 compiler = "clang";
 
             var sourcePath = Path.Combine(outputDirectory, moduleName + "_launcher.c");
-            var exePath = Path.Combine(outputDirectory, moduleName);
+            var runtimePath = Path.Combine(outputDirectory, moduleName + "_runtime.c");
 
             var psi = new ProcessStartInfo
             {
@@ -367,45 +543,35 @@ public class MIPSDecompiler
             };
 
             psi.ArgumentList.Add(sourcePath);
+            psi.ArgumentList.Add(runtimePath);
             psi.ArgumentList.Add("-std=c99");
             psi.ArgumentList.Add("-O2");
             psi.ArgumentList.Add("-o");
-            psi.ArgumentList.Add(exePath);
+            psi.ArgumentList.Add(executablePath);
 
             using var compile = Process.Start(psi);
             if (compile == null)
-                return;
+            {
+                output = "Compiler process failed to start.";
+                return false;
+            }
 
-            var compileOutput = compile.StandardOutput.ReadToEnd() + compile.StandardError.ReadToEnd();
+            output = compile.StandardOutput.ReadToEnd() + compile.StandardError.ReadToEnd();
             compile.WaitForExit();
 
             if (compile.ExitCode != 0)
             {
-                Console.WriteLine($"[C] Compile failed: {compileOutput}");
-                return;
+                output = "Compile failed: " + output;
+                return false;
             }
 
-            var runPsi = new ProcessStartInfo
-            {
-                FileName = exePath,
-                WorkingDirectory = outputDirectory,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var run = Process.Start(runPsi);
-            if (run == null)
-                return;
-
-            var runOutput = run.StandardOutput.ReadToEnd() + run.StandardError.ReadToEnd();
-            run.WaitForExit();
-            Console.WriteLine($"[C] Executed: {runOutput}");
+            output = "Compile succeeded.";
+            return true;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[C] Launch failed: {ex.Message}");
+            output = ex.ToString();
+            return false;
         }
     }
 

@@ -20,12 +20,20 @@ public class PS2RAM
     public ushort Read16(uint address)
     {
         uint a = address & 0x01FFFFFF;
-        return BitConverter.ToUInt16(_ram, (int)a);
+        return (ushort)((_ram[a] << 8) | _ram[a + 1]);
     }
 
     public uint Read32(uint address)
     {
         uint a = address & 0x01FFFFFF;
-        return BitConverter.ToUInt32(_ram, (int)a);
+        return (uint)((_ram[a] << 24) |
+                      (_ram[a + 1] << 16) |
+                      (_ram[a + 2] << 8) |
+                      _ram[a + 3]);
+    }
+
+    public byte[] GetRawBytes()
+    {
+        return (byte[])_ram.Clone();
     }
 }

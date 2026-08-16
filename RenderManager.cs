@@ -12,7 +12,10 @@ public unsafe class RenderManager
     private uint uiProgram;
     private int uScreenLoc;
 
-    private string extractionStatus = "Drop ISO or press E";
+    private string extractionStatus = "Drop ISO";
+    private string extractionStage = "";
+    private int extractionStep;
+    private int extractionStepTotal;
     private string extractionLog = "";
     private bool isExtracting;
     private bool gameReady;
@@ -24,6 +27,7 @@ public unsafe class RenderManager
 
     private bool stubReady;
     private string executionResult = "NOT RUN";
+    private bool canPlay;
 
     private readonly List<(string label, float x, float y, float w, float h)> buttons = new();
 
@@ -67,12 +71,22 @@ public unsafe class RenderManager
         DrawText("RAC DECOMPILER", 20, 15, 2.5f, new Vector3(0.95f));
 
         DrawText(isExtracting
-            ? "EXTRACTION IN PROGRESS..."
+            ? "EXTRACTING..."
             : "STATUS: " + extractionStatus,
             20, 70, 1.6f,
             isExtracting ? new Vector3(1f, 0.85f, 0.3f) : new Vector3(0.7f, 1f, 0.7f));
 
-        DrawText("DROP ISO OR PRESS E", 20, 120, 1.4f, new Vector3(0.8f));
+        if (!string.IsNullOrWhiteSpace(extractionStage))
+        {
+            DrawText($"STAGE: {extractionStage}", 20, 110, 1.4f, new Vector3(0.8f, 0.85f, 1f));
+        }
+
+        if (extractionStepTotal > 0)
+        {
+            DrawText($"STEP: {extractionStep}/{extractionStepTotal}", 20, 130, 1.2f, new Vector3(0.7f, 0.9f, 1f));
+        }
+
+        DrawText("DRAG AND DROP ISO", 20, 150, 10f, new Vector3(0.8f));
 
         DrawText("FUNCTIONS " + Format(functionsFound), 20, 250, 1.2f, new Vector3(0.8f, 0.9f, 1f));
         DrawText("UNKNOWN OPS " + Format(unknownInstructionCount), 20, 280, 1.2f, new Vector3(1f, 0.75f, 0.5f));
@@ -83,6 +97,18 @@ public unsafe class RenderManager
             stubReady ? new Vector3(0.5f, 1f, 0.6f) : new Vector3(0.9f, 0.6f, 0.6f));
 
         DrawText("RUN: " + executionResult, 20, 400, 1.2f, new Vector3(0.8f, 0.9f, 1f));
+
+        if (canPlay)
+        {
+            const float buttonX = 1040f;
+            const float buttonY = 620f;
+            const float buttonW = 180f;
+            const float buttonH = 48f;
+            buttons.Add(("PLAY", buttonX, buttonY, buttonW, buttonH));
+            DrawRect(buttonX, buttonY, buttonW, buttonH, new Vector3(0.05f, 0.4f, 0.05f));
+            DrawRect(buttonX + 4f, buttonY + 4f, buttonW - 8f, buttonH - 8f, new Vector3(0.15f, 0.8f, 0.2f));
+            DrawText("PLAY", buttonX + 56f, buttonY + 10f, 1.4f, new Vector3(0.05f, 0.05f, 0.05f));
+        }
 
         if (!string.IsNullOrEmpty(extractionLog))
         {
@@ -107,9 +133,33 @@ public unsafe class RenderManager
         isExtracting = extracting;
     }
 
+    public void SetExtractionStage(string stage) => extractionStage = stage ?? string.Empty;
+
+    public void SetExtractionStep(int step, int total)
+    {
+        extractionStep = step;
+        extractionStepTotal = total;
+    }
+
     public void SetExtractionLog(string log) => extractionLog = log ?? "";
 
     public void SetGameReady(bool ready) => gameReady = ready;
+
+    public void SetCanPlay(bool ready) => canPlay = ready;
+
+    public bool HandleClick(float x, float y)
+    {
+        foreach (var button in buttons)
+        {
+            if (x >= button.x && x <= button.x + button.w &&
+                y >= button.y && y <= button.y + button.h)
+            {
+                return button.label == "PLAY";
+            }
+        }
+
+        return false;
+    }
 
     public void SetDecompSummary(int functions, int unknownOps, int compileErrors,
         int compileWarnings, bool stubReadyState, string runResult)
@@ -165,6 +215,33 @@ void main(){
         gl.DeleteShader(f);
 
         uScreenLoc = gl.GetUniformLocation(uiProgram, "uScreen");
+    }
+
+    // =========================================================
+    // PRIMITIVE DRAWING
+    private unsafe void DrawRect(float x, float y, float w, float h, Vector3 color)
+    {
+        var verts = new float[]
+        {
+            x, y, color.X, color.Y, color.Z,
+            x + w, y, color.X, color.Y, color.Z,
+            x + w, y + h, color.X, color.Y, color.Z,
+
+            x, y, color.X, color.Y, color.Z,
+            x + w, y + h, color.X, color.Y, color.Z,
+            x, y + h, color.X, color.Y, color.Z
+        };
+
+        fixed (float* v = verts)
+        {
+            gl.BindVertexArray(uiVao);
+            gl.BindBuffer(BufferTargetARB.ArrayBuffer, uiVbo);
+            gl.BufferData(BufferTargetARB.ArrayBuffer,
+                (nuint)(verts.Length * sizeof(float)),
+                v,
+                BufferUsageARB.DynamicDraw);
+            gl.DrawArrays(GLEnum.Triangles, 0, 6);
+        }
     }
 
     // =========================================================

@@ -1,23 +1,32 @@
 using Silk.NET.OpenGL;
 using Silk.NET.Windowing;
+using Silk.NET.Input;
 using Silk.NET.Maths;
 using System;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 public class Game //generic name? for now
 {
     private IWindow? window;
     private GL? gl;
     private RenderManager renderer = new();
+    private IInputContext? inputContext;
+    private IMouse? mouse;
 
     private bool rendererInit = false;
 
     private volatile bool isExtracting;
-    private string extractionStatus = "Drop ISO or press E";
+    private volatile string extractionStatus = "Drop ISO";
+    private volatile string extractionStage = "";
+    private volatile int extractionStep;
+    private volatile int extractionStepTotal;
     private StringBuilder extractionLog = new();
     private readonly object _logLock = new();
 
@@ -29,7 +38,9 @@ public class Game //generic name? for now
     private int compileErrorCount = -1;
     private int compileWarningCount = -1;
     private bool stubReady = false;
+    private volatile bool gameReady;
     private string executionResult = "NOT RUN";
+    private string? generatedBinaryPath;
 
     private double time;
     private const double frame = 1.0 / 60.0;
@@ -65,6 +76,25 @@ public class Game //generic name? for now
     private void Load()
     {
         Log("[SYSTEM] Window created - waiting for GL init in Render()");
+
+        try
+        {
+            inputContext = window?.CreateInput();
+            mouse = inputContext?.Mice.FirstOrDefault();
+            if (mouse != null)
+            {
+                mouse.Click += OnMouseClick;
+                Log("[INPUT] Mouse click handler attached");
+            }
+            else
+            {
+                Log("[INPUT] No mouse available");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("[INPUT] Failed to initialize input: " + ex.Message);
+        }
     }
 
     // =========================================================
@@ -106,7 +136,9 @@ public class Game //generic name? for now
         }
 
         renderer.SetExtractionStatus(extractionStatus, isExtracting);
-
+        renderer.SetExtractionStage(extractionStage);
+        renderer.SetExtractionStep(extractionStep, extractionStepTotal);
+        renderer.SetCanPlay(!isExtracting && !string.IsNullOrWhiteSpace(generatedBinaryPath));
         renderer.SetDecompSummary(
             functionsFound,
             unknownInstructionCount,
@@ -120,6 +152,17 @@ public class Game //generic name? for now
             renderer.SetExtractionLog(extractionLog.ToString());
 
         renderer.Render();
+    }
+
+    private void OnMouseClick(IMouse mouse, MouseButton button, Vector2 position)
+    {
+        if (button != MouseButton.Left)
+            return;
+
+        if (renderer.HandleClick(position.X, position.Y))
+        {
+            TryPlayGeneratedBinary();
+        }
     }
 
     // =========================================================
@@ -146,7 +189,11 @@ public class Game //generic name? for now
 
         isExtracting = true;
         extractionLog.Clear();
-        extractionStatus = "RUNNING";
+        extractionStatus = "EXTRACTING";
+        extractionStage = "Starting pipeline";
+        extractionStep = 0;
+        extractionStepTotal = 8;
+        gameReady = false;
 
         Task.Run(() =>
         {
@@ -163,10 +210,14 @@ public class Game //generic name? for now
                 Log(" PIPELINE CRASH (FULL TRACE):");
                 Log(ex.ToString());
                 extractionStatus = "FAILED";
+                extractionStage = "Failed";
+                extractionStep = extractionStepTotal;
             }
             finally
             {
                 isExtracting = false;
+                if (extractionStep == 0)
+                    extractionStep = 1;
             }
         });
     }
@@ -176,18 +227,32 @@ public class Game //generic name? for now
     // =========================================================
     private void RunPipeline(string iso)
     {
+        extractionStatus = "Reading ISO";
+        extractionStage = "ISO reader init";
         Log("[1] ISO Reader Init");
+        extractionStep = 1;
         var isoReader = new ISO9660Reader(iso);
 
+        extractionStatus = "Parsing ISO";
+        extractionStage = "Parsing ISO filesystem";
         Log("[2] ISO Parse");
         isoReader.Parse();
 
+        extractionStatus = "Extracting ELF";
+        extractionStage = "Extracting boot ELF";
+        extractionStep = 2;
         Log("[3] Extract ELF");
         string elfPath = isoReader.ExtractBootElf();
 
+        extractionStatus = "Loading ELF";
+        extractionStage = "Loading ELF segments";
+        extractionStep = 3;
         Log("[4] ELF Load");
         var elf = new ElfLoader(elfPath).Load();
 
+        extractionStatus = "Initializing RAM";
+        extractionStage = "Initializing PS2 RAM";
+        extractionStep = 4;
         Log("[5] RAM Init");
         var ram = new PS2RAM();
 
@@ -216,10 +281,16 @@ public class Game //generic name? for now
             ram.Write(seg.VAddr, seg.Data);
         }
 
+        extractionStatus = "Discovering seeds";
+        extractionStage = "Finding seed functions";
+        extractionStep = 5;
         Log("[7] Seed Discovery");
         var seeds = FunctionSeedResolver.DiscoverSeeds(elfPath, elf.EntryPoint, ram, iso);
         Log("[SEED] Seeds: " + seeds.Count);
 
+        extractionStatus = "Building CFG";
+        extractionStage = "Building basic blocks";
+        extractionStep = 6;
         Log("[8] CFG Build");
         var cfg = new MIPSBasicBlockBuilder(ram);
         var expanded = new Dictionary<uint, List<MIPSBasicBlockBuilder.BasicBlock>>();
@@ -238,6 +309,9 @@ public class Game //generic name? for now
             }
         }
 
+        extractionStatus = "Expanding functions";
+        extractionStage = "Expanding functions from calls";
+        extractionStep = 7;
         Log("[9] Function Expansion");
         var expander = new MIPSFunctionExpander(ram, cfg);
         var expandedFromCalls = expander.Build(elf.EntryPoint);
@@ -254,15 +328,135 @@ public class Game //generic name? for now
 
         var decompiler = new MIPSDecompiler(ram);
         var exportDir = Path.Combine(AppContext.BaseDirectory, "decompiled");
+        extractionStatus = "Writing C output";
+        extractionStage = "Generating C module";
+        extractionStep = 8;
         decompiler.WriteCModule("DecompiledGame", elf.EntryPoint, Functions, exportDir);
+
+        var ramDumpPath = Path.Combine(exportDir, "DecompiledGame_ram.bin");
+        Directory.CreateDirectory(exportDir);
+        File.WriteAllBytes(ramDumpPath, ram.GetRawBytes());
         Log("[C] Wrote C output to: " + exportDir);
+        Log("[C] Wrote RAM image to: " + ramDumpPath);
 
         Log("[PIPE] Functions: " + functionsFound);
 
         renderer.SetGameReady(true);
-        executionResult = "C EXPORT READY";
+        gameReady = true;
+        executionResult = "COMPILING BINARY";
+        extractionStatus = "COMPILING BINARY";
+        extractionStage = "Binary compilation";
+        extractionStep = extractionStepTotal;
+        renderer.SetCanPlay(false);
+
+        Log("[PLAY] Building fresh binary in background");
+        Task.Run(() => CompileGeneratedBinary(decompiler, exportDir, "DecompiledGame"));
 
         Log("=== PIPELINE END ===");
+    }
+
+    private string? FindGeneratedBinary(string directory)
+    {
+        if (!Directory.Exists(directory))
+            return null;
+
+        string[] candidates =
+        {
+            Path.Combine(directory, "DecompiledGame"),
+            Path.Combine(directory, "DecompiledGame.exe"),
+            Path.Combine(directory, "MyModule")
+        };
+
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private void CompileGeneratedBinary(MIPSDecompiler decompiler, string exportDir, string moduleName)
+    {
+        extractionStatus = "Compiling C module";
+        extractionStage = "Compiling binary";
+        Log("[C] Compilation started");
+
+        if (decompiler.TryCompileModule(moduleName, exportDir, out var exePath, out var compileOutput))
+        {
+            generatedBinaryPath = exePath;
+            executionResult = "BINARY READY";
+            extractionStatus = "EXPORT READY";
+            extractionStage = "Complete";
+            renderer.SetCanPlay(true);
+            Log("[PLAY] Binary ready: " + generatedBinaryPath);
+        }
+        else
+        {
+            generatedBinaryPath = null;
+            executionResult = "COMPILE FAILED";
+            extractionStatus = "COMPILE FAILED";
+            extractionStage = "Compile failed";
+            renderer.SetCanPlay(false);
+            Log("[PLAY] Compile failed: " + compileOutput);
+        }
+    }
+
+    private void TryPlayGeneratedBinary()
+    {
+        if (string.IsNullOrWhiteSpace(generatedBinaryPath) || !File.Exists(generatedBinaryPath))
+        {
+            executionResult = "NO BINARY";
+            Log("[PLAY] No binary available to launch");
+            return;
+        }
+
+        try
+        {
+            var targetPath = Path.GetFullPath(generatedBinaryPath);
+            ProcessStartInfo startInfo;
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                var binaryDir = Path.GetDirectoryName(targetPath) ?? AppContext.BaseDirectory;
+                var binaryName = Path.GetFileName(targetPath);
+                var escapedBinaryDir = binaryDir.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                var escapedBinaryName = binaryName.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                var shellCommand = $"cd '{escapedBinaryDir}' && './{escapedBinaryName}'; echo EXIT:$?; echo 'Press any key to close...'; read -k 1";
+                var appleScript = $"tell application \"Terminal\"\n activate\n do script \"{shellCommand}\"\nend tell";
+
+                startInfo = new ProcessStartInfo
+                {
+                    FileName = "/usr/bin/osascript",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+
+                startInfo.ArgumentList.Add("-e");
+                startInfo.ArgumentList.Add(appleScript);
+            }
+            else
+            {
+                startInfo = new ProcessStartInfo
+                {
+                    FileName = targetPath,
+                    WorkingDirectory = Path.GetDirectoryName(targetPath) ?? AppContext.BaseDirectory,
+                    UseShellExecute = true
+                };
+            }
+
+            using var process = Process.Start(startInfo);
+            if (process == null)
+                throw new InvalidOperationException("Process.Start returned null");
+
+            executionResult = RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "TERMINAL OPENED" : "PLAYING";
+            Log("[PLAY] Started: " + targetPath);
+        }
+        catch (Exception ex)
+        {
+            executionResult = "PLAY FAILED";
+            Log("[PLAY] Failed: " + ex.Message);
+        }
     }
 
     // =========================================================

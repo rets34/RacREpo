@@ -11,18 +11,21 @@ public static class PS2SyscallEmitter
 
         string name = PS2SyscallABIResolver.GetName(id);
 
-        // Basic syscall emission layer (expand later with ABI args)
+        // Basic syscall emission layer for generated C runtime
         return id switch
         {
-            0x3C => "PS2.FlushCache();",
-            0x3D => "PS2.EnableInterrupts();",
-            0x3E => "PS2.DisableInterrupts();",
+            0x00 => "/* syscall 0 */",
+            0x3C => "FlushCache();",
+            0x3D => "EnableInterrupts();",
+            0x3E => "DisableInterrupts();",
 
-            0x01 => "return PS2.Exit();",
-            0x02 => "PS2.Print(v0);",
-            0x10 => "PS2.IO(a0, a1, a2, a3);",
+            0x01 => "ExitProgram(); return;",
+            0x02 => "PrintSyscall(v0);",
+            0x03 => "UnknownSyscall(0x03);",
+            0x10 => "IO(a0, a1, a2, a3);",
+            0x15 => "IO(a0, a1, a2, a3);",
 
-            _ => $"// syscall {id:X} ({name})"
+            _ => $"UnknownSyscall({id});"
         };
     }
 }
