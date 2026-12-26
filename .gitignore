@@ -1,6 +1,11 @@
-# Build output
+# Build output and compiled artifacts
 bin/
 obj/
+*.dll
+*.exe
+*.pdb
+*.deps.json
+*.runtimeconfig.json
 
 # macOS
 .DS_Store
@@ -9,10 +14,37 @@ obj/
 .vs/
 .idea/
 
-# Game data
+# Game data and extracted assets
 *.iso
 SCUS_971.99
 extracted_SCUS_971.99
+Data/
+extracted/
+*.wav
+*.vag
+*.vagp
+*.elf
+*.img
+*.pak
+*.tex
+*.tim
+*.dat
 
 # Generated output
 decompiled/
+_funccount/
+_regen/
+_seedcheck/
+_tmp_check/
+_tmp_verify/
+_tools/
+
+# Local logs and analysis scratch files
+*.log
+_fc_*.txt
+scratch_*.txt
+*_tmp_checkdump_out.txt
+nul
+
+# Markdown documentation
+*.md

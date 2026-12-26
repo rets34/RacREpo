@@ -17,19 +17,22 @@ public class PS2RAM
         return _ram[address & 0x01FFFFFF];
     }
 
+    // PS2 EE is little-endian (ELF e_ident[5]==0x01); halfwords and words are
+    // assembled least-significant byte first. Fixed in Round 19 — the previous
+    // big-endian assembly misdecoded every instruction fetched through this path.
     public ushort Read16(uint address)
     {
         uint a = address & 0x01FFFFFF;
-        return (ushort)((_ram[a] << 8) | _ram[a + 1]);
+        return (ushort)((_ram[a + 1] << 8) | _ram[a]);
     }
 
     public uint Read32(uint address)
     {
         uint a = address & 0x01FFFFFF;
-        return (uint)((_ram[a] << 24) |
-                      (_ram[a + 1] << 16) |
-                      (_ram[a + 2] << 8) |
-                      _ram[a + 3]);
+        return (uint)(_ram[a] |
+                      (_ram[a + 1] << 8) |
+                      (_ram[a + 2] << 16) |
+                      ((uint)_ram[a + 3] << 24));
     }
 
     public byte[] GetRawBytes()

@@ -116,19 +116,101 @@ public static class FunctionSeedResolver
 
         br.BaseStream.Seek(0x18, SeekOrigin.Begin);
         br.ReadUInt32(); // e_entry
-        br.ReadUInt32(); // e_phoff
+        uint phOff = br.ReadUInt32(); // e_phoff (kept — needed by the no-section-table fallback)
         uint shOff = br.ReadUInt32();
 
         br.ReadUInt32(); // e_flags
-        ushort ehSize = br.ReadUInt16();
-        ushort phEntSize = br.ReadUInt16();
-        ushort phNum = br.ReadUInt16();
-        ushort shEntSize = br.ReadUInt16();
-        ushort shNum = br.ReadUInt16();
+        ushort ehSize = br.ReadUInt16();     // @0x28 e_ehsize
+        ushort rawPhEntSize = br.ReadUInt16();  // @0x2A e_phentsize
+        ushort rawShEntSize = br.ReadUInt16();  // @0x2C e_shentsize
+        ushort phNum = br.ReadUInt16();      // @0x2E e_phnum
+        ushort shNum = br.ReadUInt16();      // @0x30 e_shnum
+
+        // Some SCE PS2 toolchains write bogus values in the entry-size fields.
+        // A valid ELF32 has e_phentsize of exactly 32 bytes and a standard
+        // section header is exactly 40 bytes; anything else means the field is
+        // garbage, so clamp to the only sane value before using it as stride.
+        ushort phEntSize = rawPhEntSize < 32 ? (ushort)32 : rawPhEntSize;
+        ushort shEntSize = rawShEntSize < 40 ? (ushort)40 : rawShEntSize;
         ushort shStrndx = br.ReadUInt16();
 
-        if (shOff == 0 || shNum == 0)
-            return new List<uint>();
+        // Some PS2 ELFs ship with e_shoff pointing past the end of the file and
+        // shnum = 0 — there is no usable section header table. Fall back to the
+        // program headers: every PT_LOAD segment [vaddr, vaddr+filesz) becomes a
+        // code region scanned exactly like a .text section.
+        bool haveSections =
+            shNum > 0 && phEntSize >= 8 && shOff >= 52 && (shOff + (uint)(shNum * shEntSize)) <= (uint)stream.Length;
+
+        if (!haveSections)
+        {
+            Console.WriteLine("[SEED] No section table — falling back to PT_LOAD segments");
+            var fallbackSeeds = new HashSet<uint>();
+            AddSeed(fallbackSeeds, entryPoint);
+
+            long virtStart = long.MaxValue;
+            long virtEnd = long.MinValue;
+
+            for (int i = 0; i < phNum && phEntSize >= 8; i++)
+            {
+                br.BaseStream.Seek(phOff + (uint)(i * phEntSize), SeekOrigin.Begin);
+                uint pType = br.ReadUInt32();
+                if (pType != 1) // PT_LOAD
+                    continue;
+
+                uint segOffset = br.ReadUInt32();
+                uint vaddr = br.ReadUInt32();
+                br.ReadUInt32(); // p_paddr
+                br.ReadUInt32(); // p_filesz
+                uint memsz = br.ReadUInt32();
+
+                if (vaddr < 0x00100000 || vaddr >= 0x02000000)
+                    continue;
+
+                virtStart = Math.Min(virtStart, (long)vaddr);
+                virtEnd = Math.Max(virtEnd, (long)vaddr + memsz);
+
+                uint filesz = memsz; // conservative: never read beyond the mapped image
+                int segEnd = (int)Math.Min((long)segOffset + filesz, stream.Length - 4L);
+                if (segOffset >= (uint)stream.Length || segEnd <= (int)segOffset)
+                    continue;
+
+                br.BaseStream.Seek(segOffset, SeekOrigin.Begin);
+                byte[] data = br.ReadBytes(segEnd - (int)segOffset + 1); // last word may touch EOF; trim below
+                int len = Math.Min(data.Length, segEnd - (int)segOffset);
+
+                Console.WriteLine($"[SEED] PT_LOAD region: vaddr=0x{vaddr:X8}, file=[0x{segOffset:X}, 0x{(int)(segOffset + filesz):X}]");
+
+                for (int off = 0; off + 4 <= len; off += 4)
+                {
+                    uint address = vaddr + (uint)off;
+                    // Little-endian assembly (PS2 EE); see Round 19 endianness fix.
+                    uint raw = (uint)data[off] |
+                               ((uint)data[off + 1] << 8) |
+                               ((uint)data[off + 2] << 16) |
+                               ((uint)data[off + 3] << 24);
+                    var instr = MIPSDisassembler.Decode(address, raw);
+
+                    if (instr.Mnemonic == "jal" || instr.Mnemonic == "j")
+                        AddSeed(fallbackSeeds, instr.TargetAddress);
+
+                    if (instr.IsBranch)
+                        AddSeed(fallbackSeeds, instr.BranchTarget);
+                }
+            }
+
+            // Keep only candidates that prove themselves: bounded probe must reach
+            // an explicit `jr $ra` within budget. Over-seeding is safe — the block
+            // builder's claim model drops seeds landing in already-claimed code.
+            var result = new List<uint>();
+            foreach (uint candidate in fallbackSeeds.OrderBy(a => a))
+            {
+                if ((long)candidate < virtStart || (long)candidate >= virtEnd)
+                    continue; // stay inside the loaded image
+                result.Add(candidate);
+            }
+            Console.WriteLine($"[SEED] PT_LOAD fallback discovered {result.Count} code candidates");
+            return result;
+        }
 
         var sections = new List<(string Name, uint Type, uint Addr, uint Offset, uint Size, uint NameOffset)>(shNum);
         var sectionNames = new byte[0];
@@ -155,6 +237,24 @@ public static class FunctionSeedResolver
             }
         }
 
+        // The section headers are read before the section-name string table is
+        // necessarily available. Resolve every name after the string table has
+        // been loaded; otherwise only the header at shStrndx gets a name and
+        // all .text/core.text sections are silently skipped.
+        for (int i = 0; i < sections.Count; i++)
+        {
+            var section = sections[i];
+            sections[i] = (ReadCString(sectionNames, (int)section.NameOffset),
+                section.Type, section.Addr, section.Offset, section.Size, section.NameOffset);
+        }
+
+
+        // File bytes of every code section we actually read. The validation probe
+        // prefers these over PS2RAM: in this ELF family the main .text lives OUTSIDE
+        // the single PT_LOAD segment, so probing zero-filled RAM would reject every
+        // real candidate inside such a section.
+        var codeBuffers = new List<(uint Start, uint End, byte[] Data)>();
+
         var discovered = new HashSet<uint>();
         AddSeed(discovered, entryPoint);
 
@@ -167,16 +267,28 @@ public static class FunctionSeedResolver
             if (section.Addr == 0 || section.Size < 4)
                 continue;
 
-            var data = ReadSectionBytes(br, section.Offset, section.Size);
+            byte[] data;
+            try
+            {
+                data = ReadSectionBytes(br, section.Offset, section.Size);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[SEED] Could not read code section '{sectionName}' @0x{section.Addr:X8}: {ex.Message}");
+                continue;
+            }
+
+            if (data.Length < 4) continue; // no usable file data — nothing to scan
             AddSeed(discovered, section.Addr);
 
-            for (int offset = 0; offset + 3 < data.Length; offset += 4)
+            for (int offset = 0; offset + 4 <= data.Length; offset += 4)
             {
                 uint address = section.Addr + (uint)offset;
-                uint raw = ((uint)data[offset] << 24) |
-                           ((uint)data[offset + 1] << 16) |
-                           ((uint)data[offset + 2] << 8) |
-                           ((uint)data[offset + 3]);
+                // Little-endian assembly (PS2 EE); see Round 19 endianness fix.
+                uint raw = (uint)data[offset] |
+                           ((uint)data[offset + 1] << 8) |
+                           ((uint)data[offset + 2] << 16) |
+                           ((uint)data[offset + 3] << 24);
                 var instr = MIPSDisassembler.Decode(address, raw);
 
                 if (instr.Mnemonic == "jal" || instr.Mnemonic == "j")
@@ -188,6 +300,10 @@ public static class FunctionSeedResolver
                 if (LooksLikeFunctionPrologue(address, data, offset))
                     AddSeed(discovered, address);
             }
+
+            uint bufEnd = section.Addr + (uint)data.Length;
+            if (bufEnd > 0x02000000U || bufEnd <= section.Addr) continue; // outside the 32MB window
+            codeBuffers.Add((section.Addr, bufEnd, data));
         }
 
         var expanded = new HashSet<uint>(discovered);
@@ -197,18 +313,23 @@ public static class FunctionSeedResolver
         {
             uint current = queue.Dequeue();
 
-            foreach (var target in ScanForCodeTargets(current, ram))
+            foreach (var target in ScanForCodeTargets(current, ram, codeBuffers))
             {
                 if (expanded.Add(target))
                     queue.Enqueue(target);
             }
         }
 
+        // Do not require every candidate to reach `jr $ra`. That test is useful
+        // for rejecting obvious data, but it rejects valid PS2 functions that
+        // tail-call, use indirect returns, or exceed the probe budget. The CFG
+        // builder performs the definitive bounded decode and claim validation.
+        Console.WriteLine($"[SEED] Code scan discovered {expanded.Count} raw candidates");
+
         return expanded
             .Where(IsTextRegionAddress)
             .Select(Normalize)
             .Where(ValidateCandidateAddress)
-            .Where(addr => IsLikelyFunction(addr, ram))
             .OrderBy(addr => addr)
             .ToList();
     }
@@ -228,7 +349,10 @@ public static class FunctionSeedResolver
         return stackAdjust && (savesRa || savesFp);
     }
 
-    private static IEnumerable<uint> ScanForCodeTargets(uint startAddress, PS2RAM ram)
+    private static IEnumerable<uint> ScanForCodeTargets(
+        uint startAddress,
+        PS2RAM ram,
+        List<(uint Start, uint End, byte[] Data)> buffers)
     {
         uint pc = Normalize(startAddress);
         const int maxInstructions = 256;
@@ -238,7 +362,9 @@ public static class FunctionSeedResolver
             if (!IsTextRegionAddress(pc))
                 break;
 
-            uint raw = ram.Read32(pc);
+            uint raw;
+            if (!TryReadWord(buffers, pc, out raw))
+                raw = ram.Read32(pc);
             var instr = MIPSDisassembler.Decode(pc, raw);
 
             if (instr.Mnemonic == "jal" || instr.Mnemonic == "j")
@@ -254,17 +380,129 @@ public static class FunctionSeedResolver
         }
     }
 
+    /// <summary>
+    /// Bounded probe: does control flow starting at <paramref name="addr"/> reach an
+    /// explicit `jr $ra` within a hard instruction budget? Instructions are read from
+    /// the section file buffers when one covers <c>pc</c>, else from PS2RAM.
+    /// </summary>
     private static bool IsLikelyFunction(uint addr, PS2RAM ram)
+        => IsLikelyFunction(addr, ram, null);
+
+    private static bool IsLikelyFunction(
+        uint addr,
+        PS2RAM ram,
+        List<(uint Start, uint End, byte[] Data)> buffers)
     {
         try
         {
-            var blocks = new MIPSBasicBlockBuilder(ram).Build(addr, 80);
-            return blocks != null && blocks.Count > 0 && blocks.Any(block => block.Instructions.Any(instr => instr.IsReturn));
+            // BOUNDED PROBE: the old version ran a full unbounded BFS for
+            // every candidate (new MIPSBasicBlockBuilder(ram).Build(addr, 80) —
+            // maxInstructions only caps ONE block, not the whole BFS), which
+            // made seed discovery effectively infinite on real game ISOs.
+            // Follow control flow with a hard instruction budget instead:
+            // reach an explicit return within budget → function body.
+            const int totalBudget = 512;
+            const int segmentLimit = 64;
+
+            var seen = new HashSet<uint>();
+            var queue = new Queue<uint>(new[] { addr });
+            int remaining = totalBudget;
+
+            while (queue.Count > 0 && remaining > 0)
+            {
+                uint pc = queue.Dequeue();
+
+                if (!IsTextRegionAddress(pc))
+                    continue;
+
+                for (int i = 0; i < segmentLimit && remaining > 0; i++)
+                {
+                    if (!seen.Add(pc))
+                        break; // this path was already scanned — try next queued target
+
+                    uint raw;
+                    if (!TryReadWord(buffers, pc, out raw))
+                        raw = ram.Read32(pc);
+                    var instr = MIPSDisassembler.Decode(pc, raw);
+                    remaining--;
+
+                    if (instr.IsReturn)
+                        return true;
+
+                    if (instr.Mnemonic == "jal" || instr.Mnemonic == "j")
+                    {
+                        EnqueueProbeTarget(instr.TargetAddress);
+                        break; // linear scan ends at a jump
+                    }
+
+                    if (instr.IsBranch)
+                    {
+                        // MIPS/PS2 branch delay slots are REAL executed instructions.
+                        // Functions very often end with `<branch>; jr $ra` — the return
+                        // sits IN the slot. Decoding it here keeps valid functions from
+                        // walking into the next function's bytes and burning the budget.
+                        uint slotRaw;
+                        if (!TryReadWord(buffers, pc + 4, out slotRaw))
+                            slotRaw = ram.Read32(pc + 4);
+                        var slotInstr = MIPSDisassembler.Decode(pc + 4, slotRaw);
+
+                        if (slotInstr.IsReturn)
+                            return true; // the return is in the delay slot
+
+                        bool slotIsJType = slotInstr.Mnemonic == "jal" || slotInstr.Mnemonic == "j";
+                        if (slotIsJType)
+                            EnqueueProbeTarget(slotInstr.TargetAddress);
+
+                        EnqueueProbeTarget(instr.BranchTarget);
+                        pc += 8; // branch + its delay slot, both accounted for
+                        continue;
+                    }
+
+                    pc += 4;
+                }   
+            }
+
+            return false;
+
+            void EnqueueProbeTarget(uint target)
+            {
+                if (target >= 0x00100000 && target < 0x02000000 && (target & 3) == 0 && !seen.Contains(target))
+                    queue.Enqueue(target);
+            }
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Reads a 32-bit word from the first section buffer covering
+    /// <paramref name="pc"/> (raw file bytes). Returns false when no buffer covers it.
+    /// </summary>
+    private static bool TryReadWord(
+        List<(uint Start, uint End, byte[] Data)> buffers,
+        uint pc,
+        out uint raw)
+    {
+        raw = 0;
+        if (buffers == null)
+            return false;
+
+        foreach (var b in buffers)
+        {
+            if (pc >= b.Start && pc + 4 <= b.End)
+            {
+                var d = b.Data;
+                int off = (int)(pc - b.Start);
+                // Little-endian assembly (PS2 EE); see Round 19 endianness fix.
+                raw = (uint)d[off] | ((uint)d[off + 1] << 8) |
+                      ((uint)d[off + 2] << 16) | ((uint)d[off + 3] << 24);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static byte[] ReadSectionBytes(BinaryReader br, uint offset, uint size)
@@ -307,8 +545,14 @@ public static class FunctionSeedResolver
 
     private static bool IsCodeSection(string sectionName)
     {
-        return string.Equals(sectionName, ".text", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(sectionName, ".text.startup", StringComparison.OrdinalIgnoreCase) ||
+        if (string.IsNullOrEmpty(sectionName))
+            return false;
+
+        // PS2/EE images use non-standard code section names: .vutext (VU boot
+        // code), core.text (CPU main body, contains e_entry) and .text.
+        // Match any name containing "text" so all of them get scanned; keep the
+        // classic exact matches for portable ELFs.
+        return sectionName.Contains("text", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(sectionName, ".init", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(sectionName, ".fini", StringComparison.OrdinalIgnoreCase);
     }

@@ -53,7 +53,7 @@ public static class MIPSSemanticLayer
             0x01 => new SyscallSemantic
             {
                 Name = "Exit",
-                Emit = "ExitProgram();",
+                Emit = "ExitProgram(0u); /* pc unknown on this path */",
                 Category = SyscallCategory.Process
             },
 

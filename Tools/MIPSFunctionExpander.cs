@@ -33,12 +33,23 @@ public class MIPSFunctionExpander
 
             _visitedFunctions.Add(func);
 
+            if (!IsValid(func))
+                continue;
+
             var blocks = _builder.Build(func);
+
+            // Shared builder state: if this address was already claimed by an
+            // earlier function, Build() returns nothing — skip it rather than
+            // recording an empty body (which would emit a stub with no code).
+            if (blocks == null || blocks.Count == 0)
+                continue;
 
             _functions[func] = blocks;
 
             ScanForCalls(blocks);
         }
+
+        Console.WriteLine($"[EXPANDER] Discovered {_functions.Count} functions via call graph");
 
         return _functions;
     }

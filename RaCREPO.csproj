@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -30,6 +30,16 @@
     <Compile Remove="obj/**" />
     <Compile Remove="Tools/bin/**" />
     <Compile Remove="Tools/obj/**" />
+    <!-- The _seedcheck test harness is its own project; keep it (and its generated files) out of this compile. -->
+    <Compile Remove="_seedcheck/**" />
+    <Compile Remove="_regen/**" />
+    <Compile Remove="_funccount/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Ghidra symbol table (function starts + names) for OpenGOAL-style seeding/renaming. -->
+    <Content Include="Data\ghidra_symbols.tsv" CopyToOutputDirectory="PreserveNewest" Condition="Exists('Data/ghidra_symbols.tsv')" />
+    <Content Include="Data\ghidra_addresses.txt" CopyToOutputDirectory="PreserveNewest" Condition="Exists('Data/ghidra_addresses.txt')" />
   </ItemGroup>
 
 </Project>

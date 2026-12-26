@@ -49,7 +49,7 @@ public static class PS2SyscallHandler
             SyscallId.FlushCache => "FlushCache();",
             SyscallId.EnableInterrupts => "EnableInterrupts();",
             SyscallId.DisableInterrupts => "DisableInterrupts();",
-            SyscallId.Exit => "ExitProgram();",
+            SyscallId.Exit => "ExitProgram(0u); /* pc unknown on this path */",
             SyscallId.Print => "PrintSyscall();",
             _ => $"// unhandled syscall 0x{syscallId:X}"
         };
