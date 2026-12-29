@@ -6,8 +6,8 @@ using System.Numerics;
 // RenderManager.DrawSessionView so both the main window (medium) and the
 // game window (large) can render it at any size. Shows the live code
 // coverage histogram over the 32MB RAM image fed by the child process's
-// [COV] channel, plus GS tap / synthetic-return status lines. When real GS
-// frame data lands (items 4+5), frames blit over this same surface.
+// [COV] channel, plus GS tap / synthetic-return status lines. A host-provided
+// RGBA frame can replace the histogram while retaining the telemetry strip.
 // =========================================================
 public class ViewportPanel
 {
@@ -21,6 +21,8 @@ public class ViewportPanel
     private string[] _synthRet = Array.Empty<string>();
     private bool _sessionRunning;
     private string _placeholder = "AWAITING SESSION DATA - PRESS PLAY";
+    private int _frameWidth;
+    private int _frameHeight;
 
     public void SetState(uint[] covPages, int gsWrites, int gsReads, string[] synthRet, bool sessionRunning)
     {
@@ -31,7 +33,13 @@ public class ViewportPanel
         _sessionRunning = sessionRunning;
     }
 
-    public void Draw(GLUi ui)
+    public void SetFrameSize(int width, int height)
+    {
+        _frameWidth = width;
+        _frameHeight = height;
+    }
+
+    public void Draw(GLUi ui, Action<float, float, float, float>? drawFrame = null, string? frameStatus = null)
     {
         // Frame + background.
         ui.DrawRect(X - 4f, Y - 4f, W + 8f, H + 8f, new Vector3(0.03f, 0.04f, 0.07f));
@@ -63,31 +71,54 @@ public class ViewportPanel
         float plotH = H - (plotY - Y) - axisH;
         if (plotH < 20f) plotH = 20f;
 
-        float colW = plotW / covColumns;
-        for (int i = 0; i < covColumns; i++)
+        if (drawFrame != null)
         {
-            if (covCounts[i] == 0) continue;
-            float rel = covCounts[i] / (float)maxColCount; // dim blue -> bright cyan
-            Vector3 colColor = new(
-                0.15f + 0.25f * rel,
-                0.45f + 0.55f * rel,
-                0.75f - 0.05f * rel);
-            float barH = plotH * rel;
-            if (barH < 2f) barH = 2f; // a single covered page is still visible
-            ui.DrawRect(plotX + i * colW, plotY + (plotH - barH), colW - 1f, barH, colColor);
+            float frameW = plotW;
+            float frameH = plotH;
+            float frameAspect = _frameWidth / (float)_frameHeight;
+            float plotAspect = plotW / plotH;
+            if (frameAspect > plotAspect)
+                frameH = plotW / frameAspect;
+            else
+                frameW = plotH * frameAspect;
+            drawFrame(plotX + (plotW - frameW) * 0.5f, plotY + (plotH - frameH) * 0.5f, frameW, frameH);
+        }
+        else
+        {
+            float colW = plotW / covColumns;
+            for (int i = 0; i < covColumns; i++)
+            {
+                if (covCounts[i] == 0) continue;
+                float rel = covCounts[i] / (float)maxColCount; // dim blue -> bright cyan
+                Vector3 colColor = new(
+                    0.15f + 0.25f * rel,
+                    0.45f + 0.55f * rel,
+                    0.75f - 0.05f * rel);
+                float barH = plotH * rel;
+                if (barH < 2f) barH = 2f; // a single covered page is still visible
+                ui.DrawRect(plotX + i * colW, plotY + (plotH - barH), colW - 1f, barH, colColor);
+            }
         }
 
-        // Baseline + axis labels.
-        ui.DrawRect(plotX, plotY + plotH, plotW, 1f, new Vector3(0.35f, 0.45f, 0.6f));
-        ui.DrawText("0X0", plotX + 2f, plotY + plotH + 5f, 1.1f, new Vector3(0.4f, 0.5f, 0.7f));
-        ui.DrawText("0X2000000 (32MB RAM)", plotX + plotW - 150f, plotY + plotH + 5f, 1.1f,
-            new Vector3(0.4f, 0.5f, 0.7f));
-        ui.DrawText($"{_covPages.Length} OF {ramEnd / 12u} PAGES EXECUTED",
-            plotX + 2f, plotY + plotH + 18f, 1.1f, new Vector3(0.5f, 0.75f, 0.9f));
+        if (drawFrame == null)
+        {
+            // Coverage histogram baseline + RAM axis labels.
+            ui.DrawRect(plotX, plotY + plotH, plotW, 1f, new Vector3(0.35f, 0.45f, 0.6f));
+            ui.DrawText("0X0", plotX + 2f, plotY + plotH + 5f, 1.1f, new Vector3(0.4f, 0.5f, 0.7f));
+            ui.DrawText("0X2000000 (32MB RAM)", plotX + plotW - 150f, plotY + plotH + 5f, 1.1f,
+                new Vector3(0.4f, 0.5f, 0.7f));
+            ui.DrawText($"{_covPages.Length} OF {ramEnd / 12u} PAGES EXECUTED",
+                plotX + 2f, plotY + plotH + 18f, 1.1f, new Vector3(0.5f, 0.75f, 0.9f));
 
-        if (_covPages.Length == 0)
-            ui.DrawText(_placeholder, plotX + plotW * 0.5f - ui.TextWidth(_placeholder, 1.2f) * 0.5f,
-                plotY + plotH * 0.5f, 1.2f, new Vector3(0.4f, 0.5f, 0.7f));
+            if (_covPages.Length == 0)
+                ui.DrawText(_placeholder, plotX + plotW * 0.5f - ui.TextWidth(_placeholder, 1.2f) * 0.5f,
+                    plotY + plotH * 0.5f, 1.2f, new Vector3(0.4f, 0.5f, 0.7f));
+        }
+        else
+        {
+            ui.DrawText(frameStatus ?? "HOST FRAME",
+                plotX + 2f, plotY + plotH + 8f, 1.1f, new Vector3(0.5f, 0.75f, 0.9f));
+        }
 
         // GS tap + synthetic-return status strip.
         float gsY = plotY + plotH + 32f;

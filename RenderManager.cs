@@ -91,6 +91,8 @@ public class RenderManager
         ui?.SetScreenSize(w, h);
     }
 
+    public void SetFramebufferSize(float w, float h) => ui?.SetFramebufferSize(w, h);
+
     // =========================================================
     // MAIN RENDER
     // =========================================================

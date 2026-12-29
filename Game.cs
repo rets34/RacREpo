@@ -201,7 +201,10 @@ public class Game //generic name? for now
 
         // Track the real window size so the UI scales if the window is resized.
         if (window != null)
+        {
             renderer.SetWindowSize(window.Size.X, window.Size.Y);
+            renderer.SetFramebufferSize(window.FramebufferSize.X, window.FramebufferSize.Y);
+        }
 
         lock (_logLock)
             renderer.SetExtractionLog(extractionLog.ToString());
@@ -1018,6 +1021,11 @@ public class Game //generic name? for now
             process.OutputDataReceived += (s, e) =>
             {
                 if (e.Data == null) return;
+                if (e.Data.StartsWith("[FRAME] ", StringComparison.Ordinal))
+                {
+                    HandleGameFrameLine(e.Data);
+                    return;
+                }
                 // Item 6 (Round 12): pull structured progress out of [SESSION] alive lines
                 // so the renderer can display a live dispatch counter + last PC.
                 ParseSessionAliveLine(e.Data);
@@ -1081,6 +1089,49 @@ public class Game //generic name? for now
             Log("[PLAY] Failed: " + ex.Message);
             AppendSessionLine("[SESSION] launch failed: " + ex.Message);
         }
+    }
+
+    // Native renderer frames use a bounded, single-line base64 protocol from the generated
+    // process so the OpenGL window can upload them on its own context thread.
+    private void HandleGameFrameLine(string line)
+    {
+        const string prefix = "[FRAME] ";
+        int widthEnd = line.IndexOf(' ', prefix.Length);
+        int heightEnd = widthEnd < 0 ? -1 : line.IndexOf(' ', widthEnd + 1);
+        if (widthEnd < 0 || heightEnd < 0 ||
+            !int.TryParse(line.AsSpan(prefix.Length, widthEnd - prefix.Length),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int width) ||
+            !int.TryParse(line.AsSpan(widthEnd + 1, heightEnd - widthEnd - 1),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int height))
+        {
+            AppendSessionLine("[VIDEO] Ignored malformed frame header");
+            return;
+        }
+
+        const int maxFrameDimension = 2048;
+        if (width <= 0 || height <= 0 || width > maxFrameDimension || height > maxFrameDimension)
+        {
+            AppendSessionLine($"[VIDEO] Ignored unsupported frame dimensions {width}x{height}");
+            return;
+        }
+
+        int byteCount = checked(width * height * 4);
+        int base64Length = ((byteCount + 2) / 3) * 4;
+        ReadOnlySpan<char> encoded = line.AsSpan(heightEnd + 1);
+        if (encoded.Length != base64Length)
+        {
+            AppendSessionLine($"[VIDEO] Ignored frame with {encoded.Length} base64 characters; expected {base64Length}");
+            return;
+        }
+
+        byte[] rgba = new byte[byteCount];
+        if (!Convert.TryFromBase64Chars(encoded, rgba, out int written) || written != byteCount)
+        {
+            AppendSessionLine("[VIDEO] Ignored frame with invalid base64 pixel data");
+            return;
+        }
+
+        gameViewWindow?.SetGameFrame(rgba, width, height);
     }
 
     // Item 6 (Round 12): parse "[SESSION] alive: N ... (last 0xXXXXXXXX)" lines from the

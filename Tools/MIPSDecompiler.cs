@@ -37,7 +37,20 @@ public class MIPSDecompiler
         "g_ps2_svc_unpopulated", "g_ps2_svc_unmatched",
         "Ps2SvcLookup", "RaPrintSyscallCensus",
         // Generated game-file helpers, arrays, macros and typedefs
-        "load_u32", "store_u32", "gpr", "mem", "MEM_SIZE", "MEM_MASK", "s32", "u32", "u8",
+        "load_u32", "store_u32", "gpr", "mem", "MEM_SIZE", "MEM_MASK", "s32", "u32", "u8", "ra_u64",
+        "g_vu_vf", "gpr128", "RaVuReadLane", "RaVuWriteLane", "RaVuLoadQ", "RaVuStoreQ",
+        "RaLoadQ", "RaStoreQ",
+        "RaGsFrameBase", "RaGsFrameStride", "RaGsPutPixel", "RaGsDrawLine",
+        "RaGsDrawTriangle", "RaGsPresent", "RaGsSubmitVertex", "RaGsWriteRegister",
+        "RaGifData", "RaGsReadQword", "RaGifTransfer", "RaDmaStart", "RaDmaWrite", "RaDmaRead",
+        "g_ra_gs_vram", "g_ra_gs_regs", "g_ra_dma_gif", "g_ra_gif_pending",
+        "g_ra_gif_nreg", "g_ra_gif_index", "g_ra_gif_mode", "g_ra_gif_reg",
+        "g_ra_gif_image_warned",
+        "g_ra_gs_prim", "g_ra_gs_rgba", "g_ra_gs_ofx", "g_ra_gs_ofy",
+        "g_ra_gs_sx0", "g_ra_gs_sy0", "g_ra_gs_sx1", "g_ra_gs_sy1",
+        "g_ra_gs_vx", "g_ra_gs_vy", "g_ra_gs_vc", "g_ra_gs_vcount",
+        "g_ra_gs_dirty", "g_ra_gs_bad_psm", "g_ra_gs_last_frame",
+        "RA_GS_VRAM_SIZE", "RA_GS_WIDTH", "RA_GS_HEIGHT",
         // Launcher / session engine (no-emulation flow continuation)
         "main", "FlowNext", "CallIndirect", "g_ra_flow_next", "RaLogEvent",
         // Item 6 coverage channel (Round 22)
@@ -285,7 +298,49 @@ public class MIPSDecompiler
             "#define ra gpr[31]",
             "",
             "u32 gpr[32];",
+            "static u32 gpr128[32][4];",
             "u8 mem[MEM_SIZE];",
+            "static u32 g_vu_vf[32][4];",
+            "",
+            "static u32 RaVuReadLane(u32 reg, u32 lane)",
+            "{",
+            "    reg &= 31u;",
+            "    lane &= 3u;",
+            "    if (reg == 0u) return lane == 3u ? 0x3F800000u : 0u;",
+            "    return g_vu_vf[reg][lane];",
+            "}",
+            "",
+            "static void RaVuWriteLane(u32 reg, u32 lane, u32 value)",
+            "{",
+            "    reg &= 31u;",
+            "    if (reg != 0u) g_vu_vf[reg][lane & 3u] = value;",
+            "}",
+            "",
+            "static void RaVuLoadQ(u32 addr, u32 reg)",
+            "{",
+            "    u32 base = addr & MEM_MASK;",
+            "    for (u32 lane = 0; lane < 4u; lane++)",
+            "    {",
+            "        u32 a = (base + lane * 4u) & MEM_MASK;",
+            "        u32 value = (u32)mem[a] | ((u32)mem[(a + 1u) & MEM_MASK] << 8) |",
+            "                    ((u32)mem[(a + 2u) & MEM_MASK] << 16) | ((u32)mem[(a + 3u) & MEM_MASK] << 24);",
+            "        RaVuWriteLane(reg, lane, value);",
+            "    }",
+            "}",
+            "",
+            "static void RaVuStoreQ(u32 addr, u32 reg)",
+            "{",
+            "    u32 base = addr & MEM_MASK;",
+            "    for (u32 lane = 0; lane < 4u; lane++)",
+            "    {",
+            "        u32 value = RaVuReadLane(reg, lane);",
+            "        u32 a = (base + lane * 4u) & MEM_MASK;",
+            "        mem[a] = (u8)value;",
+            "        mem[(a + 1u) & MEM_MASK] = (u8)(value >> 8);",
+            "        mem[(a + 2u) & MEM_MASK] = (u8)(value >> 16);",
+            "        mem[(a + 3u) & MEM_MASK] = (u8)(value >> 24);",
+            "    }",
+            "}",
             "",
             // ===== Round 27 Item-6: GS register-space tap (diagnostics only) =====
             // Observes loads/stores inside the graphics-register windows and prints a
@@ -314,8 +369,24 @@ public class MIPSDecompiler
             "    }",
             "}",
             "",
+            "static int RaDmaRead(u32 addr, u32* value)",
+            "{",
+            "    (void)addr;",
+            "    (void)value;",
+            "    return 0;",
+            "}",
+            "",
+            "static int RaDmaWrite(u32 addr, u32 value)",
+            "{",
+            "    (void)addr;",
+            "    (void)value;",
+            "    return 0;",
+            "}",
+            "",
             "static u32 load_u32(u32 addr)",
             "{",
+            "    u32 deviceValue;",
+            "    if (RaDmaRead(addr, &deviceValue)) return deviceValue;",
             "    if (RaGsWindow(addr)) RaGsTap(addr, 0, 0); /* pre-mask: GS taps key on raw address */",
             "    u32 baseAddr = addr & MEM_MASK;",
             "    /* Little-endian (PS2 EE) — Round 19 endianness fix. */",
@@ -327,12 +398,32 @@ public class MIPSDecompiler
             "",
             "static void store_u32(u32 addr, u32 value)",
             "{",
+            "    if (RaDmaWrite(addr, value)) return;",
             "    if (RaGsWindow(addr)) RaGsTap(addr, value, 1); /* pre-mask: GS taps key on raw address */",
             "    u32 baseAddr = addr & MEM_MASK;",
             "    mem[baseAddr] = (u8)value;",
             "    mem[baseAddr + 1] = (u8)(value >> 8);",
             "    mem[baseAddr + 2] = (u8)(value >> 16);",
             "    mem[baseAddr + 3] = (u8)(value >> 24);",
+            "}",
+            "",
+            "static void RaLoadQ(u32 addr, u32 reg)",
+            "{",
+            "    reg &= 31u;",
+            "    if (reg == 0u) return;",
+            "    for (u32 lane = 0; lane < 4u; lane++)",
+            "        gpr128[reg][lane] = load_u32(addr + lane * 4u);",
+            "    gpr[reg] = gpr128[reg][0];",
+            "}",
+            "",
+            "static void RaStoreQ(u32 addr, u32 reg)",
+            "{",
+            "    reg &= 31u;",
+            "    for (u32 lane = 0; lane < 4u; lane++)",
+            "    {",
+            "        u32 value = reg == 0u ? 0u : (lane == 0u ? gpr[reg] : gpr128[reg][lane]);",
+            "        store_u32(addr + lane * 4u, value);",
+            "    }",
             "}",
             ""
         };
@@ -590,8 +681,8 @@ public class MIPSDecompiler
             // The host app parses these into structured viewport state: the GAME VIEWPORT draws a
             // live histogram of executed regions across the whole 32MB RAM image. This is the first
             // real session-derived graphics in the viewport (previously an 'awaiting GS/VU output'
-            // placeholder) and establishes the structured stdout->viewport channel that future GS
-            // frame blits will use once items 4+5 land. Diagnostics/render-channel only - no
+            // placeholder) and shares the child stdout channel used by the initial native frame path.
+            // Diagnostics/render-channel only - no
             // register-state or control-flow effect, so walk semantics are unchanged.
             "#define RA_COV_PAGE_SHIFT 12",
             "#define RA_COV_PAGES ((int)(MEM_SIZE >> RA_COV_PAGE_SHIFT))", // MEM_SIZE is a power of two
@@ -1064,6 +1155,18 @@ public class MIPSDecompiler
         if (instr.Mnemonic == "sw")
             return $"store_u32(gpr[{instr.Rs}] + {instr.Immediate}, gpr[{instr.Rt}]);";
 
+        if (instr.Mnemonic == "lq")
+            return $"RaLoadQ(gpr[{instr.Rs}] + (u32)(s32){instr.Immediate}, {instr.Rt}u);";
+
+        if (instr.Mnemonic == "sq")
+            return $"RaStoreQ(gpr[{instr.Rs}] + (u32)(s32){instr.Immediate}, {instr.Rt}u);";
+
+        if (instr.Mnemonic == "lqc2")
+            return $"RaVuLoadQ(gpr[{instr.Rs}] + (u32)(s32){instr.Immediate}, {instr.Rt}u);";
+
+        if (instr.Mnemonic == "sqc2")
+            return $"RaVuStoreQ(gpr[{instr.Rs}] + (u32)(s32){instr.Immediate}, {instr.Rt}u);";
+
         // Terminal-branch handling. A recovered slice ends at its first control-flow
         // instruction, and GenerateCModule emits every C label flat at the top of the function
         // body - so a taken branch can never "goto" code that sits below it in this slice; any
@@ -1072,13 +1175,18 @@ public class MIPSDecompiler
         // entry: a true loop (re-run the whole slice; the step-budget watchdog bounds genuine
         // spins and keeps the stop clean). Every other target transfers control through the
         // reconstructed-flow engine instead of a C goto, so execution can actually progress.
-        if (instr.Mnemonic is "beq" or "bne" or "bltz" or "bgez")
+        if (instr.Mnemonic is "beq" or "bne" or "bltz" or "bgez" or "blez" or "bgtz" or
+            "bltzal" or "bgezal")
         {
             string cond = instr.Mnemonic switch
             {
                 "beq" => $"gpr[{instr.Rs}] == gpr[{instr.Rt}]",
                 "bne" => $"gpr[{instr.Rs}] != gpr[{instr.Rt}]",
                 "bltz" => $"(s32)gpr[{instr.Rs}] < 0",
+                "bgez" => $"(s32)gpr[{instr.Rs}] >= 0",
+                "blez" => $"(s32)gpr[{instr.Rs}] <= 0",
+                "bgtz" => $"(s32)gpr[{instr.Rs}] > 0",
+                "bltzal" => $"(s32)gpr[{instr.Rs}] < 0",
                 _ => $"(s32)gpr[{instr.Rs}] >= 0"
             };
 
@@ -1117,8 +1225,18 @@ public class MIPSDecompiler
             // each taken body; not-taken paths fall through to the standalone pc+4 statement as
             // before, so there is no double execution.
             string dsEffect = TryInlineDelaySlot(instr.Address);
-            if (!string.IsNullOrEmpty(dsEffect))
+            bool branchAndLink = instr.Mnemonic is "bltzal" or "bgezal";
+            if (branchAndLink)
+            {
+                string link = $"ra = 0x{instr.Address + 8:X8}u;";
+                takenBody = string.IsNullOrEmpty(dsEffect)
+                    ? $"{{ {link} {takenBody} }}"
+                    : $"{{ {link} {dsEffect} {takenBody} }}";
+            }
+            else if (!string.IsNullOrEmpty(dsEffect))
+            {
                 takenBody = $"{{ {dsEffect} {takenBody} }}";
+            }
 
             if (alwaysTaken)
                 return takenBody;

@@ -56,6 +56,8 @@ public static class MIPSDisassembler
             case 0x0D:
             case 0x0E:
             case 0x0F:
+            case 0x1E:
+            case 0x1F:
             case 0x20:
             case 0x21:
             case 0x23:
@@ -64,6 +66,8 @@ public static class MIPSDisassembler
             case 0x28:
             case 0x29:
             case 0x2B:
+            case 0x32:
+            case 0x3A:
                 DecodeIType(address, instruction, opcode, result);
                 break;
 
@@ -447,6 +451,18 @@ public static class MIPSDisassembler
                 result.Operands = $"{Reg(result.Rt)}, 0x{result.UImmediate:X}";
                 break;
 
+            case 0x1E: // lq
+                result.IsLoad = true;
+                result.Mnemonic = "lq";
+                result.Operands = $"{Reg(result.Rt)}, {result.Immediate}({Reg(result.Rs)})";
+                break;
+
+            case 0x1F: // sq
+                result.IsStore = true;
+                result.Mnemonic = "sq";
+                result.Operands = $"{Reg(result.Rt)}, {result.Immediate}({Reg(result.Rs)})";
+                break;
+
             case 0x20: // lb
                 result.IsLoad = true;
                 result.Mnemonic = "lb";
@@ -493,6 +509,18 @@ public static class MIPSDisassembler
                 result.IsStore = true;
                 result.Mnemonic = "sw";
                 result.Operands = $"{Reg(result.Rt)}, {result.Immediate}({Reg(result.Rs)})";
+                break;
+
+            case 0x32: // lqc2
+                result.IsLoad = true;
+                result.Mnemonic = "lqc2";
+                result.Operands = $"vf{result.Rt}, {result.Immediate}({Reg(result.Rs)})";
+                break;
+
+            case 0x3A: // sqc2
+                result.IsStore = true;
+                result.Mnemonic = "sqc2";
+                result.Operands = $"vf{result.Rt}, {result.Immediate}({Reg(result.Rs)})";
                 break;
 
             default:

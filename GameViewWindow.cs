@@ -4,6 +4,7 @@ using Silk.NET.OpenGL;
 using Silk.NET.Windowing;
 using System;
 using System.Numerics;
+using System.Threading;
 using System.Threading.Tasks;
 
 // =========================================================
@@ -11,11 +12,11 @@ using System.Threading.Tasks;
 // (own thread, own GL context) where the decompiled game session is played
 // and observed. Created by Game when PLAY is pressed; Game pushes the live
 // session state in each frame via PushState(), and this window renders:
-//   - a large GAME VIEWPORT (coverage histogram, GS/VU status),
+//   - a large GAME VIEWPORT (native frame when available, otherwise coverage and GS/VU status),
 //   - a big scrollable, selectable, copy-pasteable session LOG pane,
 //   - forwards keyboard input to Game.HandleSessionKey(name, down).
 // =========================================================
-public class GameViewWindow
+public unsafe class GameViewWindow
 {
     private IWindow? _window;
     private GL? _gl;
@@ -23,6 +24,14 @@ public class GameViewWindow
     private ViewportPanel? _viewport;
     private LogPane? _logPane;
     private bool _uiReady;
+    private readonly object _frameLock = new();
+    private PendingFrame? _pendingFrame;
+    private uint _frameTexture;
+    private int _frameTextureWidth;
+    private int _frameTextureHeight;
+    private int _maxTextureSize;
+
+    private sealed record PendingFrame(byte[] Rgba, int Width, int Height);
 
     // ---------------------------------------------------------
     // State pushed from Game's render thread each frame. Strings/arrays are
@@ -63,6 +72,7 @@ public class GameViewWindow
 
         window.Load += OnLoad;
         window.Render += OnRender;
+        window.Closing += OnClosing;
 
         // Run the window loop on a background thread so the launcher window keeps running.
         Task.Run(() =>
@@ -144,6 +154,37 @@ public class GameViewWindow
         _binaryName = binaryName;
     }
 
+    /// <summary>
+    /// Queues a top-down RGBA8 frame for presentation in the game viewport.
+    /// The input is copied, so it may be reused or modified after this call returns.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">The frame buffer is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Dimensions are not positive or overflow the supported buffer size.</exception>
+    /// <exception cref="ArgumentException">The buffer length does not match width * height * 4.</exception>
+    public void SetGameFrame(byte[] rgba, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(rgba);
+        if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Frame width must be positive.");
+        if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height), "Frame height must be positive.");
+
+        long pixelCount = (long)width * height;
+        if (pixelCount > int.MaxValue / 4)
+            throw new ArgumentOutOfRangeException(nameof(width), "Frame dimensions exceed the maximum supported byte buffer size.");
+        long expectedLength = pixelCount * 4;
+        if (rgba.Length != expectedLength)
+            throw new ArgumentException($"Expected {expectedLength} RGBA bytes for a {width}x{height} frame; received {rgba.Length}.", nameof(rgba));
+
+        int maxTextureSize = Volatile.Read(ref _maxTextureSize);
+        if (maxTextureSize > 0 && width > maxTextureSize)
+            throw new ArgumentOutOfRangeException(nameof(width), $"Frame width exceeds the OpenGL texture limit of {maxTextureSize}.");
+        if (maxTextureSize > 0 && height > maxTextureSize)
+            throw new ArgumentOutOfRangeException(nameof(height), $"Frame height exceeds the OpenGL texture limit of {maxTextureSize}.");
+
+        var snapshot = new PendingFrame((byte[])rgba.Clone(), width, height);
+        lock (_frameLock)
+            _pendingFrame = snapshot;
+    }
+
     // ---------------------------------------------------------
     // RENDER (own thread + GL context)
     // ---------------------------------------------------------
@@ -155,6 +196,7 @@ public class GameViewWindow
         if (!_uiReady)
         {
             _gl = GL.GetApi(window);
+            _maxTextureSize = _gl.GetInteger(GLEnum.MaxTextureSize);
             float w = (float)(window.Size.X > 0 ? window.Size.X : 1280);
             float h = (float)(window.Size.Y > 0 ? window.Size.Y : 800);
             _ui = new GLUi(_gl, w, h);
@@ -179,9 +221,11 @@ public class GameViewWindow
         }
 
         var ui = _ui!;
+        UploadPendingFrame();
         float sw = (float)(window.Size.X > 0 ? window.Size.X : 1280);
         float sh = (float)(window.Size.Y > 0 ? window.Size.Y : 800);
         ui.SetScreenSize(sw, sh);
+        ui.SetFramebufferSize(window.FramebufferSize.X, window.FramebufferSize.Y);
         ui.Begin();
 
         // Keep panels sized to the (possibly resized) window.
@@ -219,9 +263,81 @@ public class GameViewWindow
 
         // Viewport + log.
         _viewport.SetState(_covPages, _gsWrites, _gsReads, _synthRet, _running);
-        _viewport.Draw(ui);
+        if (_frameTexture != 0)
+        {
+            _viewport.SetFrameSize(_frameTextureWidth, _frameTextureHeight);
+            _viewport.Draw(ui,
+                (x, y, w, h) => ui.DrawTexture(_frameTexture, x, y, w, h),
+                $"HOST FRAME {_frameTextureWidth}X{_frameTextureHeight}");
+        }
+        else
+        {
+            _viewport.Draw(ui);
+        }
 
         _logPane.SetContent(_logText);
         _logPane.Draw(ui);
+    }
+
+    private void UploadPendingFrame()
+    {
+        PendingFrame? frame;
+        lock (_frameLock)
+        {
+            frame = _pendingFrame;
+            _pendingFrame = null;
+        }
+        if (frame == null) return;
+
+        var gl = _gl!;
+        if (frame.Width > _maxTextureSize || frame.Height > _maxTextureSize)
+        {
+            Console.WriteLine($"[GAMEVIEW] frame upload rejected: {frame.Width}x{frame.Height} exceeds GL_MAX_TEXTURE_SIZE {_maxTextureSize}.");
+            return;
+        }
+
+        if (_frameTexture == 0)
+        {
+            _frameTexture = gl.GenTexture();
+            gl.BindTexture(GLEnum.Texture2D, _frameTexture);
+            gl.TexParameter(GLEnum.Texture2D, GLEnum.TextureMinFilter, (int)GLEnum.Linear);
+            gl.TexParameter(GLEnum.Texture2D, GLEnum.TextureMagFilter, (int)GLEnum.Linear);
+            gl.TexParameter(GLEnum.Texture2D, GLEnum.TextureWrapS, (int)GLEnum.ClampToEdge);
+            gl.TexParameter(GLEnum.Texture2D, GLEnum.TextureWrapT, (int)GLEnum.ClampToEdge);
+        }
+        else
+        {
+            gl.BindTexture(GLEnum.Texture2D, _frameTexture);
+        }
+
+        try
+        {
+            fixed (byte* pixels = frame.Rgba)
+                gl.TexImage2D(GLEnum.Texture2D, 0, (int)GLEnum.Rgba8,
+                    (uint)frame.Width, (uint)frame.Height, 0,
+                    GLEnum.Rgba, GLEnum.UnsignedByte, pixels);
+            var error = gl.GetError();
+            if (error != GLEnum.NoError)
+                throw new InvalidOperationException($"OpenGL returned {error} while uploading the RGBA frame.");
+
+            _frameTextureWidth = frame.Width;
+            _frameTextureHeight = frame.Height;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("[GAMEVIEW] frame upload failed: " + ex.Message);
+        }
+    }
+
+    private void OnClosing()
+    {
+        if (_frameTexture != 0)
+        {
+            _gl?.DeleteTexture(_frameTexture);
+            _frameTexture = 0;
+        }
+        _ui?.Dispose();
+        _ui = null;
+        _gl = null;
     }
 }

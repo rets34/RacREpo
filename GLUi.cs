@@ -10,16 +10,23 @@ using System.Numerics;
 // punctuation the logs actually contain), and text measurement for layout.
 // Coordinates are top-left origin, +y down (the vertex shader flips y).
 // =========================================================
-public unsafe class GLUi
+public unsafe class GLUi : IDisposable
 {
     private readonly GL gl;
     private uint program;
     private uint vao;
     private uint vbo;
+    private uint textureProgram;
+    private uint textureVao;
+    private uint textureVbo;
     private int uScreenLoc;
     private int uAlphaLoc;
+    private int uTextureScreenLoc;
+    private int uTextureLoc;
     private float screenWidth;
     private float screenHeight;
+    private float framebufferWidth;
+    private float framebufferHeight;
 
     // Monospace metrics: 5 px glyph + 1 px gap, scaled.
     public const int GlyphW = 5;
@@ -34,6 +41,8 @@ public unsafe class GLUi
         gl = graphics;
         screenWidth = width;
         screenHeight = height;
+        framebufferWidth = width;
+        framebufferHeight = height;
         CreateUiProgram();
 
         vao = gl.GenVertexArray();
@@ -49,12 +58,20 @@ public unsafe class GLUi
         // Alpha blending so selection highlights / dim panels composite properly.
         gl.Enable(EnableCap.Blend);
         gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+
     }
 
     public void SetScreenSize(float w, float h)
     {
         screenWidth = w;
         screenHeight = h;
+    }
+
+    public void SetFramebufferSize(float w, float h)
+    {
+        if (w <= 0 || h <= 0) return;
+        framebufferWidth = w;
+        framebufferHeight = h;
     }
 
     public float ScreenWidth => screenWidth;
@@ -97,9 +114,53 @@ void main(){
         uAlphaLoc = gl.GetUniformLocation(program, "uAlpha");
     }
 
+    private void CreateTextureProgram()
+    {
+        string vs = @"#version 330 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUv;
+uniform vec2 uScreen;
+out vec2 vUv;
+void main(){
+    vec2 p = aPos / uScreen * 2.0 - 1.0;
+    p.y = -p.y;
+    gl_Position = vec4(p,0,1);
+    vUv = aUv;
+}";
+        string fs = @"#version 330 core
+in vec2 vUv;
+uniform sampler2D uTexture;
+out vec4 FragColor;
+void main(){ FragColor = vec4(texture(uTexture, vUv).rgb, 1.0); }";
+
+        uint v = gl.CreateShader(ShaderType.VertexShader);
+        gl.ShaderSource(v, vs);
+        gl.CompileShader(v);
+        uint f = gl.CreateShader(ShaderType.FragmentShader);
+        gl.ShaderSource(f, fs);
+        gl.CompileShader(f);
+        textureProgram = gl.CreateProgram();
+        gl.AttachShader(textureProgram, v);
+        gl.AttachShader(textureProgram, f);
+        gl.LinkProgram(textureProgram);
+        gl.DeleteShader(v);
+        gl.DeleteShader(f);
+
+        uTextureScreenLoc = gl.GetUniformLocation(textureProgram, "uScreen");
+        uTextureLoc = gl.GetUniformLocation(textureProgram, "uTexture");
+        textureVao = gl.GenVertexArray();
+        textureVbo = gl.GenBuffer();
+        gl.BindVertexArray(textureVao);
+        gl.BindBuffer(BufferTargetARB.ArrayBuffer, textureVbo);
+        gl.VertexAttribPointer(0, 2, VertexAttribPointerType.Float, false, (uint)(4 * sizeof(float)), (nint)0);
+        gl.EnableVertexAttribArray(0);
+        gl.VertexAttribPointer(1, 2, VertexAttribPointerType.Float, false, (uint)(4 * sizeof(float)), (nint)(2 * sizeof(float)));
+        gl.EnableVertexAttribArray(1);
+    }
+
     public void Begin()
     {
-        gl.Viewport(0, 0, (uint)screenWidth, (uint)screenHeight);
+        gl.Viewport(0, 0, (uint)framebufferWidth, (uint)framebufferHeight);
         gl.ClearColor(0.05f, 0.065f, 0.095f, 1f);
         gl.Clear((uint)ClearBufferMask.ColorBufferBit);
         gl.UseProgram(program);
@@ -136,6 +197,37 @@ void main(){
         gl.Uniform1(uAlphaLoc, alpha);
         Quad(x, y, w, h, color);
         Flush();
+    }
+
+    public void DrawTexture(uint texture, float x, float y, float w, float h)
+    {
+        if (textureProgram == 0)
+            CreateTextureProgram();
+
+        float[] vertices =
+        {
+            x,     y,     0f, 0f,
+            x + w, y,     1f, 0f,
+            x + w, y + h, 1f, 1f,
+            x,     y,     0f, 0f,
+            x + w, y + h, 1f, 1f,
+            x,     y + h, 0f, 1f
+        };
+
+        Flush();
+        gl.UseProgram(textureProgram);
+        gl.Uniform2(uTextureScreenLoc, screenWidth, screenHeight);
+        gl.Uniform1(uTextureLoc, 0);
+        gl.ActiveTexture(TextureUnit.Texture0);
+        gl.BindTexture(TextureTarget.Texture2D, texture);
+        gl.BindVertexArray(textureVao);
+        gl.BindBuffer(BufferTargetARB.ArrayBuffer, textureVbo);
+        fixed (float* p = vertices)
+            gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(vertices.Length * sizeof(float)), p, BufferUsageARB.DynamicDraw);
+        gl.DrawArrays(GLEnum.Triangles, 0, 6);
+
+        gl.UseProgram(program);
+        gl.Uniform2(uScreenLoc, screenWidth, screenHeight);
     }
 
     public float TextWidth(string text, float scale) => text.Length * Advance * scale;
@@ -183,6 +275,17 @@ void main(){
     public void DrawTextCentered(string text, float cx, float y, float scale, Vector3 color, float alpha = 1f)
     {
         DrawText(text, cx - TextWidth(text, scale) * 0.5f, y, scale, color, alpha);
+    }
+
+    public void Dispose()
+    {
+        if (textureVbo != 0) gl.DeleteBuffer(textureVbo);
+        if (textureVao != 0) gl.DeleteVertexArray(textureVao);
+        if (textureProgram != 0) gl.DeleteProgram(textureProgram);
+        if (vbo != 0) gl.DeleteBuffer(vbo);
+        if (vao != 0) gl.DeleteVertexArray(vao);
+        if (program != 0) gl.DeleteProgram(program);
+        textureVbo = textureVao = textureProgram = vbo = vao = program = 0;
     }
 }
 
